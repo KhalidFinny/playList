@@ -1,5 +1,6 @@
 import { hashPassword, verifyPassword } from "./lib/password";
 import { searchSuggestions, searchYouTube } from "./lib/youtube";
+import { fetchAccount, mintAccessToken, pollDeviceLink, startDeviceLink } from "./lib/google";
 
 export interface Env {
   ROOM: DurableObjectNamespace;
@@ -81,6 +82,7 @@ export class RoomHub {
   private searchCache = new Map<string, unknown>();
   private static readonly SEARCH_CACHE_MAX = 100;
   private rateLimits = new Map<string, number[]>();
+  private youtubeToken: { accessToken: string; expiresAt: number } | null = null;
 
   constructor(state: DurableObjectState, env: Env) {
     this.state = state;
@@ -178,6 +180,10 @@ export class RoomHub {
     }
     if (url.pathname === "/api/metrics") {
       return json({ error: "Not found" }, 404);
+    }
+
+    if (url.pathname.startsWith("/api/youtube/")) {
+      return this.youtubeAccount(req, url);
     }
 
     if (req.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
@@ -853,6 +859,118 @@ export class RoomHub {
         .toArray();
       if (taken.length === 0) return value;
     }
+  }
+
+  /**
+   * The room's own YouTube account.
+   *
+   * The admin links it once by approving a code on google.com/device; listener
+   * traffic then resolves as that account. Everything except the token route is
+   * admin-only, and the token route answers only a request from this Worker,
+   * which strips the internal header from anything a client sends.
+   */
+  private async youtubeAccount(req: Request, url: URL): Promise<Response> {
+    const scope = "__youtube__";
+    const status = () => {
+      const raw = this.getMeta(scope, "session");
+      if (!raw) return { connected: false, email: "" };
+      const stored = JSON.parse(raw) as { email?: string; name?: string };
+      return { connected: true, email: stored.email ?? "", name: stored.name ?? "" };
+    };
+
+    if (url.pathname === "/api/youtube/token") {
+      if (req.headers.get("x-preview-internal") !== "1") {
+        return json({ error: "Not found" }, 404);
+      }
+      const raw = this.getMeta(scope, "session");
+      if (!raw) return json({ token: "" });
+      const stored = JSON.parse(raw) as { refreshToken?: string };
+      if (!stored.refreshToken) return json({ token: "" });
+
+      if (!this.youtubeToken || this.youtubeToken.expiresAt - Date.now() < 60_000) {
+        try {
+          this.youtubeToken = await mintAccessToken(stored.refreshToken);
+        } catch (err) {
+          console.error("[youtube] token refresh:", err);
+          return json({ token: "" });
+        }
+      }
+      return json({ token: this.youtubeToken.accessToken });
+    }
+
+    const token = (req.headers.get("Authorization") ?? "").replace(/^Bearer\s+/i, "");
+    const adminId = this.sessionAdmin(token);
+    if (!adminId) return json({ error: "Unauthorized" }, 401);
+
+    if (url.pathname === "/api/youtube/status" && req.method === "GET") {
+      const state = status();
+      return json({ ...state, pending: Boolean(this.getMeta(scope, "link")) });
+    }
+
+    if (url.pathname === "/api/youtube/link" && req.method === "POST") {
+      try {
+        const link = await startDeviceLink();
+        this.setMeta(
+          scope,
+          "link",
+          JSON.stringify({ deviceCode: link.deviceCode, expiresAt: link.expiresAt }),
+        );
+        return json({
+          userCode: link.userCode,
+          verificationUrl: link.verificationUrl,
+          interval: link.interval,
+          expiresAt: link.expiresAt,
+        });
+      } catch (err) {
+        console.error("[youtube] link start:", err);
+        return json({ error: "Could not start the sign-in" }, 502);
+      }
+    }
+
+    if (url.pathname === "/api/youtube/link/poll" && req.method === "POST") {
+      const raw = this.getMeta(scope, "link");
+      if (!raw) return json({ state: "expired" });
+      const pending = JSON.parse(raw) as { deviceCode: string; expiresAt: number };
+      if (pending.expiresAt < Date.now()) {
+        this.setMeta(scope, "link", "");
+        return json({ state: "expired" });
+      }
+
+      try {
+        const polled = await pollDeviceLink(pending.deviceCode);
+        if (polled.state !== "linked") return json({ state: polled.state });
+
+        const account = await fetchAccount(polled.accessToken).catch(() => ({ email: "", name: "" }));
+        this.setMeta(
+          scope,
+          "session",
+          JSON.stringify({
+            refreshToken: polled.refreshToken,
+            email: account.email,
+            name: account.name,
+            connectedAt: Date.now(),
+          }),
+        );
+        this.setMeta(scope, "link", "");
+        this.youtubeToken = {
+          accessToken: polled.accessToken,
+          expiresAt: Date.now() + polled.expiresIn * 1000,
+        };
+        return json({ state: "linked", ...status() });
+      } catch (err) {
+        console.error("[youtube] link poll:", err);
+        return json({ error: "Could not finish the sign-in" }, 502);
+      }
+    }
+
+    if (url.pathname === "/api/youtube/link" && req.method === "DELETE") {
+      this.setMeta(scope, "session", "");
+      this.setMeta(scope, "link", "");
+      this.youtubeToken = null;
+      return json({ connected: false });
+    }
+
+    return json({ error: "Not found" }, 404);
   }
 
   private getMeta(roomId: string, key: string): string | null {

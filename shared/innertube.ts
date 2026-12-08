@@ -153,8 +153,15 @@ function readError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-/** The anonymous visitor the player expects. Empty is tolerated by the caller. */
-export async function fetchVisitor(timeoutMs = 4000): Promise<string> {
+/**
+ * The visitor the player expects. Empty is tolerated by the caller.
+ *
+ * `cookie` is a signed-in session. The player answers `LOGIN_REQUIRED: Sign in
+ * to confirm you're not a bot` for most music videos from any anonymous
+ * request, whatever the address or client, and a session cookie is what makes
+ * it answer instead.
+ */
+export async function fetchVisitor(timeoutMs = 4000, cookie = ""): Promise<string> {
   const response = await fetch(VISITOR_ENDPOINT, {
     method: "POST",
     headers: {
@@ -164,6 +171,7 @@ export async function fetchVisitor(timeoutMs = 4000): Promise<string> {
       Origin: "https://music.youtube.com",
       Referer: "https://music.youtube.com/",
       "User-Agent": DESKTOP_UA,
+      ...(cookie ? { Cookie: cookie } : {}),
     },
     body: JSON.stringify({
       context: {
@@ -238,6 +246,8 @@ async function askPlayer(
   videoId: string,
   visitor: string,
   timeoutMs: number,
+  cookie = "",
+  accessToken = "",
 ): Promise<Asked> {
   const client = CLIENTS[clientId];
   const headers: Record<string, string> = {
@@ -250,6 +260,10 @@ async function askPlayer(
     "X-Youtube-Client-Version": client.version,
   };
   if (visitor) headers["X-Goog-Visitor-Id"] = visitor;
+  if (cookie) headers.Cookie = cookie;
+  // A signed-in account. The player answers as that account, which is what stops
+  // the "confirm you're not a bot" refusal for the tracks it applies to.
+  if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
 
   const response = await fetch(PLAYER_ENDPOINT, {
     method: "POST",
@@ -319,10 +333,16 @@ export async function resolveAudioStream(
     timeoutMs?: number;
     probe?: boolean;
     rounds?: number;
+    /** A signed-in session cookie; the only thing that clears the bot check. */
+    cookie?: string;
+    /** An OAuth access token for a signed-in account; same effect as `cookie`. */
+    accessToken?: string;
   } = {},
 ): Promise<ResolveResult> {
   const started = Date.now();
   const timeoutMs = options.timeoutMs ?? DEFAULT_PLAYER_TIMEOUT_MS;
+  const cookie = options.cookie ?? "";
+  const accessToken = options.accessToken ?? "";
   const attempts: string[] = [];
   const rounds = Math.min(options.rounds ?? ROUNDS.length, ROUNDS.length);
   let visitor = options.visitor ?? "";
@@ -338,14 +358,14 @@ export async function resolveAudioStream(
         issuedVisitor = "";
       } else {
         try {
-          visitor = await fetchVisitor();
+          visitor = await fetchVisitor(undefined, cookie);
         } catch (err) {
           attempts.push(`visitor: ${readError(err)}`);
         }
       }
-    } else if (!visitor) {
+    } else if (!visitor && !accessToken) {
       try {
-        visitor = await fetchVisitor();
+        visitor = await fetchVisitor(undefined, cookie);
       } catch (err) {
         attempts.push(`visitor: ${readError(err)}`);
       }
@@ -353,7 +373,7 @@ export async function resolveAudioStream(
 
     const clients = ROUNDS[round] ?? ROUNDS[ROUNDS.length - 1] ?? ["vision"];
     const asked = await Promise.allSettled(
-      clients.map((clientId) => askPlayer(clientId, videoId, visitor, timeoutMs)),
+      clients.map((clientId) => askPlayer(clientId, videoId, visitor, timeoutMs, cookie, accessToken)),
     );
 
     for (const [index, result] of asked.entries()) {

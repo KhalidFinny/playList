@@ -12,6 +12,7 @@ import { Logo } from "../shared/components/Logo";
 import { transitions } from "../shared/motion/springs";
 import { StationCard } from "../features/admin/components/StationCard";
 import { AdminApprovalCard } from "../features/admin/components/AdminApprovalCard";
+import { YouTubeAccountCard } from "../features/admin/components/YouTubeAccountCard";
 import { ROOM_MODE_OPTIONS } from "../shared/lib/roomMode";
 import type {
   CreateStationResponse,
@@ -23,8 +24,10 @@ import type {
   Station,
 } from "../shared/types";
 
-const isHubTab = (value: string): value is "stations" | "users" =>
-  value === "stations" || value === "users";
+type HubTab = "stations" | "users" | "account";
+
+const isHubTab = (value: string): value is HubTab =>
+  value === "stations" || value === "users" || value === "account";
 
 export function AdminHubPage() {
   const { token, user, logout } = useAdminAuth();
@@ -39,7 +42,7 @@ export function AdminHubPage() {
   const [newStationId, setNewStationId] = useState("");
   const [newStationMode, setNewStationMode] = useState<RoomMode>("approval");
   const [pendingAdmins, setPendingAdmins] = useState<PendingAdmin[]>([]);
-  const [activeHubTab, setActiveHubTab] = useState<"stations" | "users">("stations");
+  const [activeHubTab, setActiveHubTab] = useState<HubTab>("stations");
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
 
   useEffect(() => {
@@ -158,6 +161,7 @@ export function AdminHubPage() {
                       </span>
                     ) : undefined,
                 },
+                { id: "account", label: "Account" },
               ]
             : undefined
         }
@@ -169,7 +173,17 @@ export function AdminHubPage() {
 
       <main className="mx-auto max-w-5xl px-4 py-8 sm:px-6 sm:py-12">
         <AnimatePresence mode="wait">
-          {activeHubTab === "stations" ? (
+          {activeHubTab === "account" ? (
+            <motion.div
+              key="account"
+              initial={{ opacity: 0, y: 12 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -12 }}
+              transition={transitions.base}
+            >
+              <YouTubeAccountCard token={token} />
+            </motion.div>
+          ) : activeHubTab === "stations" ? (
             <motion.div
               key="stations"
               initial={{ opacity: 0, y: 12 }}

@@ -21,10 +21,14 @@ const inflight = new Map<string, Promise<AudioStream>>();
 let visitor = "";
 let visitorAt = 0;
 
+// The signed-in session, when the deployment sets one. Same reason as the
+// Worker's: an anonymous player request is refused for most music videos.
+const cookie = () => process.env.YOUTUBE_COOKIE ?? "";
+
 async function currentVisitor(): Promise<string> {
   if (visitor && Date.now() - visitorAt < VISITOR_MAX_MS) return visitor;
   try {
-    visitor = await fetchVisitor();
+    visitor = await fetchVisitor(undefined, cookie());
     visitorAt = Date.now();
   } catch {
     // A player request can still work without one; do not fail on the visitor.
@@ -63,6 +67,7 @@ export async function getAudioStream(videoId: string, fresh = false): Promise<Au
 
     const result = await resolveAudioStream(videoId, {
       visitor: await currentVisitor(),
+      cookie: cookie(),
     });
     visitor = result.visitor;
     visitorAt = Date.now();

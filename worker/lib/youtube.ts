@@ -40,7 +40,7 @@ const resolving = new Map<string, Promise<AudioStream>>();
 let visitor = "";
 let visitorAt = 0;
 
-async function currentVisitor(ctx: ExecutionContext | undefined, fresh: boolean): Promise<string> {
+async function currentVisitor(ctx: ExecutionContext | undefined, fresh: boolean, cookie = ""): Promise<string> {
   if (!fresh && visitor && Date.now() - visitorAt < VISITOR_TTL_SECONDS * 1000) return visitor;
 
   if (!fresh) {
@@ -54,7 +54,7 @@ async function currentVisitor(ctx: ExecutionContext | undefined, fresh: boolean)
   }
 
   try {
-    visitor = await fetchVisitor();
+    visitor = await fetchVisitor(undefined, cookie);
     visitorAt = Date.now();
     if (visitor) {
       const stored = new Response(visitor, {
@@ -75,6 +75,8 @@ export async function getAudioStream(
   videoId: string,
   ctx?: ExecutionContext,
   fresh = false,
+  cookie = "",
+  accessToken = "",
 ): Promise<AudioStream> {
   const key = cacheKey(videoId);
 
@@ -91,7 +93,9 @@ export async function getAudioStream(
     let stream: ResolveResult;
     try {
       stream = await resolveAudioStream(videoId, {
-        visitor: await currentVisitor(ctx, fresh),
+        visitor: await currentVisitor(ctx, fresh, cookie),
+        cookie,
+        accessToken,
       });
     } catch (err) {
       // The visitor is the likeliest reason a resolution failed; drop it so the

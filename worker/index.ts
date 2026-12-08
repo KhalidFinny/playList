@@ -17,6 +17,16 @@ export interface Env {
    * YouTube itself. It must be an https origin; unset keeps today's behaviour.
    */
   PREVIEW_ORIGIN?: string;
+  /**
+   * A signed-in YouTube session, as a `Cookie` header string.
+   *
+   * Anonymous player requests get `LOGIN_REQUIRED: Sign in to confirm you're not
+   * a bot` for most music videos, from any address and any client, so the
+   * resolver answers nothing for that share of the catalog. A session cookie is
+   * what makes the player answer. Set it with
+   * `bunx wrangler secret put YOUTUBE_COOKIE`.
+   */
+  YOUTUBE_COOKIE?: string;
 }
 
 const json = (body: unknown, status = 200) =>
@@ -64,6 +74,25 @@ function harden(response: Response): Response {
   });
 }
 
+// The account token costs one hub round trip, and an `<audio>` element makes
+// several range requests per track, so it is held for a few minutes. The hub
+// mints a new access token from the refresh token anyway when it expires.
+let accountToken = { token: "", at: 0 };
+
+async function youtubeAccountToken(env: Env): Promise<string> {
+  if (accountToken.token && Date.now() - accountToken.at < 5 * 60_000) return accountToken.token;
+  try {
+    const hub = await env.ROOM.get(env.ROOM.idFromName("hub")).fetch(
+      new Request("https://hub/api/youtube/token", { headers: { "x-preview-internal": "1" } }),
+    );
+    const data = (await hub.json()) as { token?: string };
+    accountToken = { token: data.token ?? "", at: Date.now() };
+  } catch (err) {
+    console.error("[preview] account token:", err);
+  }
+  return accountToken.token;
+}
+
 export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(req.url);
@@ -74,23 +103,46 @@ export default {
     // A residential resolver beats this Worker's datacenter address for the
     // tracks YouTube bot-checks. Forward the whole preview surface, stream
     // included, so the resolver's IP is the one the signed URL is bound to.
+    // A refusal there falls through to this Worker: the two addresses play
+    // different shares of the catalog, and neither one covers it alone.
     if (env.PREVIEW_ORIGIN && url.pathname.startsWith("/api/preview/")) {
-      return harden(await forwardPreview(env.PREVIEW_ORIGIN, req));
+      try {
+        const forwarded = await forwardPreview(env.PREVIEW_ORIGIN, req);
+        if (forwarded.status < 500) return harden(forwarded);
+        await forwarded.body?.cancel();
+      } catch (err) {
+        console.error("[preview] resolver unreachable:", err);
+      }
     }
 
-    if (stream) return harden(await proxyStream(stream[1], req, ctx));
+    if (stream) {
+      const token = env.YOUTUBE_COOKIE ? "" : await youtubeAccountToken(env);
+      return harden(await proxyStream(stream[1], req, ctx, env.YOUTUBE_COOKIE, token));
+    }
 
     // Preview resolution is stateless: it needs no room, so it is answered here
     // rather than in the hub. That also means it runs the code that was just
     // deployed, instead of whatever version the long-lived hub object started on.
     const preview = /^\/api\/preview\/([A-Za-z0-9_-]{11})$/.exec(url.pathname);
-    if (preview)
-      return harden(await resolvePreview(preview[1], ctx, url.searchParams.has("fresh")));
+    if (preview) {
+      const token = env.YOUTUBE_COOKIE ? "" : await youtubeAccountToken(env);
+      return harden(
+        await resolvePreview(preview[1], ctx, url.searchParams.has("fresh"), env.YOUTUBE_COOKIE, token),
+      );
+    }
 
     // A room id has to be known before the socket is accepted, and this app
     // joins by passkey, so every socket lands on the same hub object.
     if (url.pathname.startsWith("/socket.io") || url.pathname.startsWith("/api/")) {
-      const hub = await env.ROOM.get(env.ROOM.idFromName("hub")).fetch(req);
+      // The hub trusts this header to hand out the account token, so it must
+      // never survive a request that came from a client.
+      if (!req.headers.has("x-preview-internal")) {
+        const hub = await env.ROOM.get(env.ROOM.idFromName("hub")).fetch(req);
+        return harden(hub);
+      }
+      const headers = new Headers(req.headers);
+      headers.delete("x-preview-internal");
+      const hub = await env.ROOM.get(env.ROOM.idFromName("hub")).fetch(new Request(req, { headers }));
       return harden(hub);
     }
 
@@ -103,9 +155,11 @@ async function resolvePreview(
   videoId: string,
   ctx: ExecutionContext,
   fresh = false,
+  cookie = "",
+  accessToken = "",
 ): Promise<Response> {
   try {
-    const audio = await getAudioStream(videoId, ctx, fresh);
+    const audio = await getAudioStream(videoId, ctx, fresh, cookie, accessToken);
     return json({
       // Always the stable stream URL. `fresh` re-resolves the cache behind it;
       // carrying it into the media URL would make every range request fresh.
@@ -164,10 +218,12 @@ async function proxyStream(
   videoId: string,
   req: Request,
   ctx: ExecutionContext,
+  cookie = "",
+  accessToken = "",
 ): Promise<Response> {
   let upstream: Awaited<ReturnType<typeof getAudioStream>>;
   try {
-    upstream = await getAudioStream(videoId, ctx);
+    upstream = await getAudioStream(videoId, ctx, false, cookie, accessToken);
   } catch (err) {
     console.error(`[stream] ${videoId}:`, err);
     return json({ error: "Failed to get audio stream" }, 502);
@@ -193,7 +249,7 @@ async function proxyStream(
   if (response.status === 401 || response.status === 403 || response.status === 410) {
     try {
       await response.body?.cancel();
-      upstream = await getAudioStream(videoId, ctx, true);
+      upstream = await getAudioStream(videoId, ctx, true, cookie, accessToken);
       response = await fetch(upstream.url, { headers: streamHeaders(upstream) });
     } catch (err) {
       console.error(`[stream] ${videoId} fresh retry:`, err);
